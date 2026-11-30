@@ -12,6 +12,7 @@ import {
 import {
   getCrosswalkTexture,
   getRoadTexture,
+  getSignCanvas,
   setMaxAnisotropy,
 } from './textures.js';
 
@@ -59,12 +60,36 @@ function normalizeAngleDiff(a, b) {
   return d;
 }
 
+function traceRoundedRect(ctx, x, y, w, h, r) {
+  if (typeof ctx.roundRect === 'function') {
+    ctx.roundRect(x, y, w, h, r);
+    return;
+  }
+  const rad = Math.min(r, Math.abs(w) / 2, Math.abs(h) / 2);
+  ctx.moveTo(x + rad, y);
+  ctx.lineTo(x + w - rad, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+  ctx.lineTo(x + w, y + h - rad);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+  ctx.lineTo(x + rad, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+  ctx.lineTo(x, y + rad);
+  ctx.quadraticCurveTo(x, y, x + rad, y);
+}
+
 export class DrivingWorld {
   constructor(container, callbacks = {}) {
     this.container = container;
     this.callbacks = callbacks;
 
-    this.isSoftwareGl = this._detectSoftwareGl();
+    this.isSoftwareGl = false;
+    this.is2dFallback = false;
+    this.canvas2d = null;
+    this.ctx2d = null;
+    this.cam2dPos = { x: LANE_RIGHT_X, z: -8 };
+    this.cam2dYaw = 0;
+    this.cam2dScale = 15;
+    this.static2dRefs = [];
     this.renderer = null;
     this.scene = null;
     this.camera = null;
@@ -101,62 +126,122 @@ export class DrivingWorld {
     this._initScene();
   }
 
-  _detectSoftwareGl() {
+  _detectSoftwareGlFromContext(gl) {
     try {
-      const canvas = document.createElement('canvas');
-      const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
       if (!gl) return true;
       const ext = gl.getExtension('WEBGL_debug_renderer_info');
       const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
       const gpu = String(gl.getParameter(param) || '');
-      gl.getExtension('WEBGL_lose_context')?.loseContext();
       return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
     } catch {
       return true;
     }
   }
 
+  _createWebGLRenderer() {
+    const attempts = [
+      () =>
+        new THREE.WebGLRenderer({
+          antialias: true,
+          powerPreference: 'high-performance',
+        }),
+      () =>
+        new THREE.WebGLRenderer({
+          antialias: false,
+          powerPreference: 'default',
+        }),
+      () =>
+        new THREE.WebGLRenderer({
+          antialias: false,
+          failIfMajorPerformanceCaveat: false,
+        }),
+      () => {
+        const canvas = document.createElement('canvas');
+        const gl =
+          canvas.getContext('webgl2', { antialias: false, failIfMajorPerformanceCaveat: false }) ||
+          canvas.getContext('webgl2');
+        if (!gl) return null;
+        return new THREE.WebGLRenderer({ canvas, context: gl, antialias: false });
+      },
+    ];
+
+    for (const create of attempts) {
+      try {
+        const renderer = create();
+        if (renderer) return renderer;
+      } catch {
+        // امتحان حالت بعدی
+      }
+    }
+    return null;
+  }
+
+  _init2dFallback(width, height) {
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return false;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.max(1, Math.floor(width * dpr));
+    canvas.height = Math.max(1, Math.floor(height * dpr));
+    canvas.style.width = '100%';
+    canvas.style.height = '100%';
+    canvas.style.display = 'block';
+
+    this.container.appendChild(canvas);
+    this.canvas2d = canvas;
+    this.ctx2d = ctx;
+    this.is2dFallback = true;
+    return true;
+  }
+
   _initScene() {
     const width = this.container.clientWidth || window.innerWidth;
     const height = this.container.clientHeight || window.innerHeight;
 
-    try {
-      this.renderer = new THREE.WebGLRenderer({
-        antialias: !this.isSoftwareGl,
-        powerPreference: 'high-performance',
+    this.renderer = this._createWebGLRenderer();
+    if (!this.renderer) {
+      const ok2d = this._init2dFallback(width, height);
+      if (!ok2d) {
+        this.callbacks.onWebGLError?.(new Error('WebGL and 2D Canvas unavailable'));
+        return;
+      }
+    } else {
+      this.isSoftwareGl = this._detectSoftwareGlFromContext(this.renderer.getContext());
+      this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+      this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      this.renderer.toneMappingExposure = 1.08;
+      this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+      this.renderer.setSize(width, height);
+      this.renderer.shadowMap.enabled = !this.isSoftwareGl;
+      this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+      setMaxAnisotropy(this.renderer.capabilities.getMaxAnisotropy());
+
+      this.renderer.domElement.addEventListener('webglcontextlost', (e) => {
+        e.preventDefault();
+        this._stopLoop();
       });
-    } catch (err) {
-      this.callbacks.onWebGLError?.(err);
-      return;
+      this.renderer.domElement.addEventListener('webglcontextrestored', () => {
+        this._startLoop();
+      });
+
+      this.container.appendChild(this.renderer.domElement);
     }
-
-    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.08;
-    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
-    this.renderer.setSize(width, height);
-    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-
-    setMaxAnisotropy(this.renderer.capabilities.getMaxAnisotropy());
-
-    this.renderer.domElement.addEventListener('webglcontextlost', (e) => {
-      e.preventDefault();
-      this._stopLoop();
-    });
-    this.renderer.domElement.addEventListener('webglcontextrestored', () => {
-      this._startLoop();
-    });
-
-    this.container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(this.skyPalette.sky);
     this.scene.fog = new THREE.Fog(this.skyPalette.fog, 55, 220);
 
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    pmrem.dispose();
+    if (this.renderer) {
+      try {
+        const pmrem = new THREE.PMREMGenerator(this.renderer);
+        this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+        pmrem.dispose();
+      } catch {
+        // ادامه بدون محیط بازتابی PMREM در دستگاه‌های محدود
+      }
+    }
 
     // near = 0.6 برای دقت بسیار بالاتر بافر عمق و حذف کامل لرزش (Z-fighting)
     this.camera = new THREE.PerspectiveCamera(54, width / height, 0.6, 320);
@@ -199,8 +284,12 @@ export class DrivingWorld {
     this.scene.add(this.dynamicGroup);
     this._buildPreviewScenery();
 
-    if (!this.isSoftwareGl) {
-      this.renderer.compile(this.scene, this.camera);
+    if (this.renderer && !this.isSoftwareGl) {
+      try {
+        this.renderer.compile(this.scene, this.camera);
+      } catch {
+        // ادامه در صورت محدودیت کامپایل اولیه
+      }
     }
 
     this._onResize = () => this._handleResize();
@@ -243,13 +332,19 @@ export class DrivingWorld {
     const demoSign = createSignPostModel('stop', 'octagon', this.isSoftwareGl);
     demoSign.position.set(ROAD_WIDTH / 2 + 1.25, 0, -18);
     previewGroup.add(demoSign);
+    this.static2dRefs.push({ type: 'sign', obj: demoSign, signKey: 'stop', shape: 'octagon' });
 
     const demoTree1 = createTreeModel(1.1);
     demoTree1.position.set(-ROAD_WIDTH / 2 - 3.6, 0, -12);
     const demoTree2 = createTreeModel(0.95);
     demoTree2.position.set(ROAD_WIDTH / 2 + 3.8, 0, -28);
     previewGroup.add(demoTree1, demoTree2);
+    this.static2dRefs.push(
+      { type: 'tree', obj: demoTree1, radius: 1.4 },
+      { type: 'tree', obj: demoTree2, radius: 1.25 },
+    );
     this.dynamicGroup.add(previewGroup);
+    this.dynamicGroup.updateMatrixWorld(true);
   }
 
   _disposeObject3D(obj) {
@@ -267,6 +362,7 @@ export class DrivingWorld {
   _clearDynamicWorld() {
     this._disposeObject3D(this.dynamicGroup);
     this.dynamicGroup.clear();
+    this.static2dRefs = [];
     this.animatedProps = [];
     this.trafficLights = [];
     this.trafficActors = [];
@@ -353,11 +449,24 @@ export class DrivingWorld {
     const endPt = localToWorld(curX, curZ, curHeading, LANE_RIGHT_X, -45);
     this.waypoints.push({ x: endPt.x, z: endPt.z, turnSignal: null, speedScale: 1 });
 
+    this.dynamicGroup.updateMatrixWorld(true);
     this.mode = 'driving';
   }
 
   _addRoadSlice(parent, startZ, length, lineType = 'dashed', lanes = 2, roadStyle = 'urban') {
     const width = lanes >= 4 ? 16.5 : ROAD_WIDTH;
+    this.static2dRefs.push({
+      type: 'road',
+      obj: parent,
+      lx: 0,
+      lz: startZ - length / 2,
+      width,
+      length,
+      rotY: 0,
+      lineType,
+      lanes,
+      roadStyle,
+    });
     const roadGeo = new THREE.PlaneGeometry(width, length);
     const repeatY = Math.max(1, Math.round(length / 36));
     const roadMat = new THREE.MeshStandardMaterial({
@@ -395,23 +504,37 @@ export class DrivingWorld {
     const palette = [0x475569, 0x64748b, 0x52525b, 0x3f4f63];
     for (let zOff = 8; zOff < length - 14; zOff += 18) {
       const z = segStartZ - zOff;
-      const treeL = createTreeModel(0.9 + ((idx + zOff) % 3) * 0.14);
+      const sL = 0.9 + ((idx + zOff) % 3) * 0.14;
+      const treeL = createTreeModel(sL);
       treeL.position.set(-ROAD_WIDTH / 2 - 2.6, 0, z);
       parent.add(treeL);
 
-      const treeR = createTreeModel(0.95 + ((idx + zOff + 1) % 3) * 0.12);
+      const sR = 0.95 + ((idx + zOff + 1) % 3) * 0.12;
+      const treeR = createTreeModel(sR);
       treeR.position.set(ROAD_WIDTH / 2 + 2.6, 0, z - 6);
       parent.add(treeR);
 
+      this.static2dRefs.push(
+        { type: 'tree', obj: treeL, radius: 1.25 * sL },
+        { type: 'tree', obj: treeR, radius: 1.25 * sR },
+      );
+
       if (!isHighway && zOff % 36 === 8) {
         const bH = 8 + ((idx + zOff) % 4) * 3.2;
-        const bldgL = createBuildingModel(7, bH, 9, palette[(idx + zOff) % palette.length]);
+        const cL = palette[(idx + zOff) % palette.length];
+        const bldgL = createBuildingModel(7, bH, 9, cL);
         bldgL.position.set(-ROAD_WIDTH / 2 - 9.8, 0, z - 4);
         parent.add(bldgL);
 
-        const bldgR = createBuildingModel(7, bH * 0.85, 9, palette[(idx + zOff + 1) % palette.length]);
+        const cR = palette[(idx + zOff + 1) % palette.length];
+        const bldgR = createBuildingModel(7, bH * 0.85, 9, cR);
         bldgR.position.set(ROAD_WIDTH / 2 + 9.8, 0, z - 8);
         parent.add(bldgR);
+
+        this.static2dRefs.push(
+          { type: 'building', obj: bldgL, w: 7, d: 9, color: cL },
+          { type: 'building', obj: bldgR, w: 7, d: 9, color: cR },
+        );
       }
     }
   }
@@ -453,6 +576,12 @@ export class DrivingWorld {
       sign.position.set(ROAD_WIDTH / 2 + 1.15, 0, scenarioLocalZ + 2);
       sign.rotation.y = -0.18;
       segGroup.add(sign);
+      this.static2dRefs.push({
+        type: 'sign',
+        obj: sign,
+        signKey: cfg.signKey,
+        shape: cfg.shape || 'circle',
+      });
 
       pushWp(LANE_RIGHT_X, -20);
       const triggerWpIdx = pushWp(LANE_RIGHT_X, stopLocalZ + 2, { questionTriggerIdx: idx });
@@ -559,10 +688,51 @@ export class DrivingWorld {
       stopLine.position.set(LANE_RIGHT_X, 0.03, scenarioLocalZ + halfBox + 0.5);
       segGroup.add(stopLine);
 
+      this.static2dRefs.push(
+        { type: 'square', obj: segGroup, lx: 0, lz: scenarioLocalZ, size: halfBox * 2 },
+        {
+          type: 'road',
+          obj: segGroup,
+          lx: -halfBox - 14,
+          lz: scenarioLocalZ,
+          width: ROAD_WIDTH,
+          length: 28,
+          rotY: Math.PI / 2,
+          lineType: 'dashed',
+          lanes: 2,
+          roadStyle: 'urban',
+        },
+        {
+          type: 'road',
+          obj: segGroup,
+          lx: halfBox + 14,
+          lz: scenarioLocalZ,
+          width: ROAD_WIDTH,
+          length: 28,
+          rotY: -Math.PI / 2,
+          lineType: 'dashed',
+          lanes: 2,
+          roadStyle: 'urban',
+        },
+        {
+          type: 'stopLine',
+          obj: segGroup,
+          lx: LANE_RIGHT_X,
+          lz: scenarioLocalZ + halfBox + 0.5,
+          width: ROAD_WIDTH * 0.42,
+        },
+      );
+
       if (cfg.kind === 'main_vs_side' && cfg.yieldForPlayer) {
         const ySign = createSignPostModel('yield', 'inverted_triangle', this.isSoftwareGl);
         ySign.position.set(ROAD_WIDTH / 2 + 1.1, 0, scenarioLocalZ + halfBox + 0.8);
         segGroup.add(ySign);
+        this.static2dRefs.push({
+          type: 'sign',
+          obj: ySign,
+          signKey: 'yield',
+          shape: 'inverted_triangle',
+        });
       }
 
       const carColors = [0xdc2626, 0x2563eb, 0xfacc15];
@@ -738,6 +908,10 @@ export class DrivingWorld {
       const rbSign = createSignPostModel('roundabout_sign', 'circle', this.isSoftwareGl);
       rbSign.position.set(ROAD_WIDTH / 2 + 1.1, 0, rbZ + plazaR + 1.0);
       segGroup.add(rbSign);
+      this.static2dRefs.push(
+        { type: 'roundabout', obj: segGroup, lx: 0, lz: rbZ, plazaR, islandR: 5.5 },
+        { type: 'sign', obj: rbSign, signKey: 'roundabout_sign', shape: 'circle' },
+      );
 
       // جاده‌های خروجی از لبه بیرونی میدان
       this._addRoadSlice(segGroup, rbZ - plazaR, 26, 'dashed', 2, 'urban');
@@ -842,6 +1016,17 @@ export class DrivingWorld {
       tLight.position.set(ROAD_WIDTH / 2 + 0.9, 0, scenarioLocalZ - 1.5);
       segGroup.add(tLight);
       this.trafficLights.push(tLight);
+      this.static2dRefs.push(
+        {
+          type: 'crosswalk',
+          obj: segGroup,
+          lx: 0,
+          lz: scenarioLocalZ + 2,
+          width: ROAD_WIDTH,
+          length: 4.2,
+        },
+        { type: 'trafficLight', obj: tLight },
+      );
 
       if (cfg.pedestrians) {
         const ped1 = createPedestrianModel(0x38bdf8);
@@ -981,6 +1166,7 @@ export class DrivingWorld {
         const tri = createEmergencyTriangleModel();
         tri.position.set(shoulderX, 0, scenarioLocalZ + 3.5);
         segGroup.add(tri);
+        this.static2dRefs.push({ type: 'triangle', obj: tri });
 
         this.obstacleVehicles.push({ mesh: brokenCar, radius: 1.4 });
       } else {
@@ -1082,12 +1268,17 @@ export class DrivingWorld {
       const dt = Math.min(this.clock.getDelta(), 0.08);
       const elapsed = this.clock.getElapsedTime();
       this._update(dt, elapsed);
-      this.renderer.render(this.scene, this.camera);
 
-      if (this.isSoftwareGl) {
-        this._afterDraw(tick);
-      } else {
+      if (this.is2dFallback) {
+        this._render2d(elapsed);
         this.frameId = requestAnimationFrame(tick);
+      } else {
+        this.renderer.render(this.scene, this.camera);
+        if (this.isSoftwareGl) {
+          this._afterDraw(tick);
+        } else {
+          this.frameId = requestAnimationFrame(tick);
+        }
       }
     };
     tick();
@@ -1095,15 +1286,19 @@ export class DrivingWorld {
 
   _afterDraw(cb) {
     const gl = this.renderer.getContext();
-    const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    const sync = gl.fenceSync ? gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0) : null;
+    if (!sync) {
+      this.frameId = window.setTimeout(cb, 80);
+      return;
+    }
     gl.flush();
     const poll = () => {
       if (this.disposed) return;
-      const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+      const state = gl.getSyncParameter(sync, gl.SYNC_STATUS);
       if (state === gl.UNSIGNALED) {
         this.frameId = window.setTimeout(poll, 5);
       } else {
-        if (sync) gl.deleteSync(sync);
+        gl.deleteSync(sync);
         this.frameId = window.setTimeout(cb, 80);
       }
     };
@@ -1496,12 +1691,463 @@ export class DrivingWorld {
     }
   }
 
+  _extractWorldPose(obj) {
+    const e = obj.matrixWorld.elements;
+    return {
+      x: e[12],
+      z: e[14],
+      yaw: Math.atan2(-e[2], e[0]),
+    };
+  }
+
+  _draw2dCar(ctx, x, z, yaw, userData, elapsed, camX, camZ, camYaw, scale, cx, cy) {
+    const dx = x - camX;
+    const dz = z - camZ;
+    const cosC = Math.cos(camYaw);
+    const sinC = Math.sin(camYaw);
+    const camRight = dx * cosC - dz * sinC;
+    const camFwd = -dx * sinC - dz * cosC;
+    const sx = cx + camRight * scale;
+    const sy = cy - camFwd * scale;
+
+    ctx.save();
+    ctx.translate(sx, sy);
+    ctx.rotate(camYaw - yaw);
+
+    const w = 1.9 * scale;
+    const h = 4.3 * scale;
+    const hexColor = `#${((userData?.bodyColor ?? 0xe2e8f0) >>> 0).toString(16).padStart(6, '0')}`;
+
+    // سایه خودرو
+    ctx.fillStyle = 'rgba(2, 6, 23, 0.45)';
+    ctx.beginPath();
+    traceRoundedRect(ctx, -w * 0.56, -h * 0.52 + 2, w * 1.12, h * 1.04, 6);
+    ctx.fill();
+
+    // بدنه
+    ctx.fillStyle = hexColor;
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    traceRoundedRect(ctx, -w / 2, -h / 2, w, h, 5);
+    ctx.fill();
+    ctx.stroke();
+
+    // شیشه جلو و عقب
+    ctx.fillStyle = '#0f172a';
+    ctx.beginPath();
+    traceRoundedRect(ctx, -w * 0.38, -h * 0.28, w * 0.76, h * 0.54, 3);
+    ctx.fill();
+
+    // سقف
+    ctx.fillStyle = hexColor;
+    ctx.beginPath();
+    traceRoundedRect(ctx, -w * 0.34, -h * 0.14, w * 0.68, h * 0.34, 2);
+    ctx.fill();
+
+    // علامت تاکسی یا چراغ گردان امدادی
+    if (userData?.isTaxi) {
+      ctx.fillStyle = '#facc15';
+      ctx.fillRect(-w * 0.18, -h * 0.04, w * 0.36, h * 0.1);
+    }
+    if (userData?.isEmergency) {
+      const phase = Math.floor(elapsed * 6) % 2 === 0;
+      ctx.fillStyle = phase ? '#ff2424' : '#7f1d1d';
+      ctx.fillRect(-w * 0.28, -h * 0.05, w * 0.26, h * 0.1);
+      ctx.fillStyle = phase ? '#1e3a8a' : '#3b82f6';
+      ctx.fillRect(w * 0.02, -h * 0.05, w * 0.26, h * 0.1);
+    }
+
+    // چراغ جلو
+    ctx.fillStyle = '#fef3c7';
+    ctx.fillRect(-w * 0.38, -h * 0.51, w * 0.24, 3);
+    ctx.fillRect(w * 0.14, -h * 0.51, w * 0.24, 3);
+
+    // چراغ ترمز عقب
+    ctx.fillStyle = userData?.isBraking ? '#ff2d2d' : '#991b1b';
+    ctx.fillRect(-w * 0.38, h * 0.47, w * 0.24, 3.5);
+    ctx.fillRect(w * 0.14, h * 0.47, w * 0.24, 3.5);
+
+    // چراغ‌های راهنما
+    const blinkOn = Math.floor(elapsed * 3.2) % 2 === 0;
+    const sig = userData?.turnSignal;
+    if (blinkOn && (sig === 'left' || sig === 'hazard')) {
+      ctx.fillStyle = '#ffa500';
+      ctx.beginPath();
+      ctx.arc(-w * 0.45, -h * 0.44, 3.5, 0, Math.PI * 2);
+      ctx.arc(-w * 0.45, h * 0.44, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    if (blinkOn && (sig === 'right' || sig === 'hazard')) {
+      ctx.fillStyle = '#ffa500';
+      ctx.beginPath();
+      ctx.arc(w * 0.45, -h * 0.44, 3.5, 0, Math.PI * 2);
+      ctx.arc(w * 0.45, h * 0.44, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  _render2d(elapsed) {
+    if (!this.ctx2d || !this.canvas2d) return;
+    const ctx = this.ctx2d;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const width = this.canvas2d.width / dpr;
+    const height = this.canvas2d.height / dpr;
+
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    // تعیین مرکز و زاویه دوربین متناسب با وضعیت آزمون
+    let goalX = this.playerCar.position.x;
+    let goalZ = this.playerCar.position.z;
+    let goalYaw = this.carYaw;
+    let goalScale = Math.max(10, Math.min(width, height) / 42);
+
+    if (this.mode === 'menu' || this.mode === 'results') {
+      goalX = LANE_RIGHT_X;
+      goalZ = -10;
+      goalYaw = 0;
+      goalScale = Math.max(11, Math.min(width, height) / 36);
+    } else if (this.mode === 'driving') {
+      const fwdX = -Math.sin(this.carYaw);
+      const fwdZ = -Math.cos(this.carYaw);
+      goalX = this.playerCar.position.x + fwdX * 14;
+      goalZ = this.playerCar.position.z + fwdZ * 14;
+      goalYaw = this.carYaw;
+      goalScale = Math.max(10, Math.min(width, height) / 44);
+    } else if (this.mode === 'question' || this.mode === 'feedback') {
+      const meta = this.questionMeta[this.currentIdx];
+      const q = this.deck[this.currentIdx];
+      if (meta) {
+        const focusLocalZ =
+          q?.scenarioType === 'intersection' || q?.scenarioType === 'roundabout'
+            ? meta.scenarioLocalZ + 3
+            : meta.scenarioLocalZ + 6;
+        const fw = localToWorld(meta.sx, meta.sz, meta.h, 0, focusLocalZ);
+        goalX = fw.x;
+        goalZ = fw.z;
+        goalYaw = meta.h;
+        goalScale =
+          q?.scenarioType === 'intersection' || q?.scenarioType === 'roundabout'
+            ? Math.max(8, Math.min(width, height) / 52)
+            : Math.max(10.5, Math.min(width, height) / 40);
+        if (this.cameraAltView) {
+          goalScale *= 1.25;
+        }
+      }
+    }
+
+    this.cam2dPos.x += (goalX - this.cam2dPos.x) * 0.16;
+    this.cam2dPos.z += (goalZ - this.cam2dPos.z) * 0.16;
+    this.cam2dYaw += normalizeAngleDiff(goalYaw, this.cam2dYaw) * 0.16;
+    this.cam2dScale += (goalScale - this.cam2dScale) * 0.16;
+
+    const camX = this.cam2dPos.x;
+    const camZ = this.cam2dPos.z;
+    const camYaw = this.cam2dYaw;
+    const scale = this.cam2dScale;
+    const cx = width * 0.5;
+    const cy = this.mode === 'question' || this.mode === 'feedback' ? height * 0.34 : height * 0.56;
+
+    const toScreen = (wx, wz) => {
+      const dx = wx - camX;
+      const dz = wz - camZ;
+      const cosC = Math.cos(camYaw);
+      const sinC = Math.sin(camYaw);
+      const camRight = dx * cosC - dz * sinC;
+      const camFwd = -dx * sinC - dz * cosC;
+      return { x: cx + camRight * scale, y: cy - camFwd * scale };
+    };
+
+    // پس‌زمینه زمین
+    ctx.fillStyle = '#334136';
+    ctx.fillRect(0, 0, width, height);
+
+    const maxRangeSq = 140 * 140;
+
+    // ۱. کشیدن جاده‌ها، چهارراه‌ها و میادین
+    for (const item of this.static2dRefs) {
+      if (item.type !== 'road' && item.type !== 'square' && item.type !== 'roundabout') continue;
+      const pose = this._extractWorldPose(item.obj);
+      const wPos =
+        item.lx !== undefined ? localToWorld(pose.x, pose.z, pose.yaw, item.lx, item.lz) : pose;
+      const dSq = (wPos.x - camX) ** 2 + (wPos.z - camZ) ** 2;
+      if (dSq > maxRangeSq) continue;
+
+      const sp = toScreen(wPos.x, wPos.z);
+      ctx.save();
+      ctx.translate(sp.x, sp.y);
+      ctx.rotate(camYaw - pose.yaw - (item.rotY || 0));
+
+      if (item.type === 'road') {
+        const rw = item.width * scale;
+        const rl = item.length * scale;
+        // جدول یا گاردریل
+        if (item.roadStyle === 'highway') {
+          ctx.fillStyle = '#cbd5e1';
+          ctx.fillRect(-rw / 2 - 0.65 * scale, -rl / 2, 0.25 * scale, rl);
+          ctx.fillRect(rw / 2 + 0.4 * scale, -rl / 2, 0.25 * scale, rl);
+        } else {
+          ctx.fillStyle = '#94a3b8';
+          ctx.fillRect(-rw / 2 - 1.5 * scale, -rl / 2, 1.5 * scale, rl);
+          ctx.fillRect(rw / 2, -rl / 2, 1.5 * scale, rl);
+        }
+        // آسفالت
+        ctx.fillStyle = '#2b313c';
+        ctx.fillRect(-rw / 2, -rl / 2, rw, rl);
+        // خطوط حاشیه
+        ctx.fillStyle = '#e2e8f0';
+        ctx.fillRect(-rw / 2 + 0.35 * scale, -rl / 2, 0.22 * scale, rl);
+        ctx.fillRect(rw / 2 - 0.57 * scale, -rl / 2, 0.22 * scale, rl);
+
+        // خط‌کشی میانی
+        if (item.lanes >= 4) {
+          ctx.fillStyle = '#facc15';
+          ctx.fillRect(-0.25 * scale, -rl / 2, 0.16 * scale, rl);
+          ctx.fillRect(0.09 * scale, -rl / 2, 0.16 * scale, rl);
+          ctx.fillStyle = '#f1f5f9';
+          for (let y = -rl / 2 + 1.5 * scale; y < rl / 2; y += 7.5 * scale) {
+            ctx.fillRect(-rw * 0.25, y, 0.2 * scale, 4 * scale);
+            ctx.fillRect(rw * 0.25, y, 0.2 * scale, 4 * scale);
+          }
+        } else if (item.lineType === 'double_solid') {
+          ctx.fillStyle = '#facc15';
+          ctx.fillRect(-0.28 * scale, -rl / 2, 0.18 * scale, rl);
+          ctx.fillRect(0.1 * scale, -rl / 2, 0.18 * scale, rl);
+        } else if (item.lineType === 'solid') {
+          ctx.fillStyle = '#f8fafc';
+          ctx.fillRect(-0.12 * scale, -rl / 2, 0.24 * scale, rl);
+        } else if (item.lineType === 'solid_and_dashed') {
+          ctx.fillStyle = '#f8fafc';
+          ctx.fillRect(-0.3 * scale, -rl / 2, 0.2 * scale, rl);
+          for (let y = -rl / 2 + 1.5 * scale; y < rl / 2; y += 7.5 * scale) {
+            ctx.fillRect(0.1 * scale, y, 0.2 * scale, 4 * scale);
+          }
+        } else {
+          ctx.fillStyle = '#f8fafc';
+          for (let y = -rl / 2 + 1.5 * scale; y < rl / 2; y += 7.5 * scale) {
+            ctx.fillRect(-0.12 * scale, y, 0.24 * scale, 4 * scale);
+          }
+        }
+      } else if (item.type === 'square') {
+        const s = item.size * scale;
+        ctx.fillStyle = '#2b313c';
+        ctx.fillRect(-s / 2, -s / 2, s, s);
+      } else if (item.type === 'roundabout') {
+        ctx.fillStyle = '#2b313c';
+        ctx.beginPath();
+        ctx.arc(0, 0, (item.plazaR + 0.5) * scale, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#2d6a4f';
+        ctx.beginPath();
+        ctx.arc(0, 0, item.islandR * scale, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#e2e8f0';
+        ctx.beginPath();
+        ctx.arc(0, 0, 1.1 * scale, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // ۲. خطوط ایست، خط عابر پیاده و ساختمان‌ها و درختان
+    for (const item of this.static2dRefs) {
+      if (
+        item.type !== 'stopLine' &&
+        item.type !== 'crosswalk' &&
+        item.type !== 'tree' &&
+        item.type !== 'building'
+      ) {
+        continue;
+      }
+      const pose = this._extractWorldPose(item.obj);
+      const wPos =
+        item.lx !== undefined ? localToWorld(pose.x, pose.z, pose.yaw, item.lx, item.lz) : pose;
+      const dSq = (wPos.x - camX) ** 2 + (wPos.z - camZ) ** 2;
+      if (dSq > maxRangeSq) continue;
+
+      const sp = toScreen(wPos.x, wPos.z);
+      ctx.save();
+      ctx.translate(sp.x, sp.y);
+      ctx.rotate(camYaw - pose.yaw);
+
+      if (item.type === 'stopLine') {
+        ctx.fillStyle = '#f8fafc';
+        ctx.fillRect((-item.width * scale) / 2, -0.25 * scale, item.width * scale, 0.5 * scale);
+      } else if (item.type === 'crosswalk') {
+        const cw = item.width * scale;
+        const cl = item.length * scale;
+        ctx.fillStyle = '#f8fafc';
+        ctx.fillRect(-cw * 0.46, cl * 0.36, cw * 0.92, 0.35 * scale);
+        for (let sx = -cw * 0.44; sx < cw * 0.42; sx += 1.45 * scale) {
+          ctx.fillRect(sx, -cl * 0.4, 0.85 * scale, cl * 0.65);
+        }
+      } else if (item.type === 'tree') {
+        ctx.fillStyle = '#2d6a4f';
+        ctx.beginPath();
+        ctx.arc(0, 0, item.radius * scale, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#40916c';
+        ctx.beginPath();
+        ctx.arc(0.2 * scale, -0.2 * scale, item.radius * 0.68 * scale, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (item.type === 'building') {
+        const bw = item.w * scale;
+        const bd = item.d * scale;
+        ctx.fillStyle = `#${(item.color >>> 0).toString(16).padStart(6, '0')}`;
+        ctx.fillRect(-bw / 2, -bd / 2, bw, bd);
+        ctx.strokeStyle = '#1e293b';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(-bw / 2, -bd / 2, bw, bd);
+      }
+      ctx.restore();
+    }
+
+    // ۳. مثلث خطر، تابلوها و چراغ راهنمایی
+    for (const item of this.static2dRefs) {
+      if (item.type !== 'sign' && item.type !== 'trafficLight' && item.type !== 'triangle') continue;
+      const pose = this._extractWorldPose(item.obj);
+      const dSq = (pose.x - camX) ** 2 + (pose.z - camZ) ** 2;
+      if (dSq > maxRangeSq) continue;
+
+      const sp = toScreen(pose.x, pose.z);
+      ctx.save();
+      ctx.translate(sp.x, sp.y);
+
+      if (item.type === 'triangle') {
+        ctx.fillStyle = '#f97316';
+        ctx.beginPath();
+        ctx.moveTo(0, -0.7 * scale);
+        ctx.lineTo(-0.65 * scale, 0.55 * scale);
+        ctx.lineTo(0.65 * scale, 0.55 * scale);
+        ctx.closePath();
+        ctx.fill();
+      } else if (item.type === 'sign') {
+        const signCanvas = getSignCanvas(item.signKey);
+        const size = Math.max(28, 2.2 * scale);
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.75)';
+        ctx.beginPath();
+        ctx.arc(0, 0, size * 0.56, 0, Math.PI * 2);
+        ctx.fill();
+        if (signCanvas) {
+          ctx.drawImage(signCanvas, -size / 2, -size / 2, size, size);
+        }
+      } else if (item.type === 'trafficLight') {
+        const state = item.obj.userData?.state || 'red';
+        const blinkOn = Math.floor(elapsed * 2.2) % 2 === 0;
+        const rOn = state === 'red' || (state === 'flashing_red' && blinkOn);
+        const yOn = state === 'yellow' || (state === 'flashing_yellow' && blinkOn);
+        const gOn = state === 'green';
+
+        const boxW = Math.max(14, 1.1 * scale);
+        const boxH = boxW * 2.4;
+        ctx.fillStyle = '#0b0f17';
+        ctx.strokeStyle = '#94a3b8';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        traceRoundedRect(ctx, -boxW / 2, -boxH / 2, boxW, boxH, 4);
+        ctx.fill();
+        ctx.stroke();
+
+        const r = boxW * 0.28;
+        ctx.fillStyle = rOn ? '#ff1e1e' : '#331111';
+        ctx.beginPath();
+        ctx.arc(0, -boxH * 0.28, r, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = yOn ? '#ffd000' : '#332808';
+        ctx.beginPath();
+        ctx.arc(0, 0, r, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = gOn ? '#10e848' : '#0a2b14';
+        ctx.beginPath();
+        ctx.arc(0, boxH * 0.28, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.restore();
+    }
+
+    // ۴. عابران پیاده
+    for (const ped of this.pedestrianActors) {
+      ped.mesh.getWorldPosition(_tmpActorWorld);
+      const sp = toScreen(_tmpActorWorld.x, _tmpActorWorld.z);
+      ctx.fillStyle = '#38bdf8';
+      ctx.beginPath();
+      ctx.arc(sp.x, sp.y, Math.max(4, 0.45 * scale), 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#f8fafc';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
+
+    // ۵. خودروهای ترافیک، پارک‌شده و میدان
+    this.dynamicGroup.updateMatrixWorld(true);
+    const drawnMeshes = new Set();
+
+    for (const actor of this.trafficActors) {
+      if (actor.removed) continue;
+      drawnMeshes.add(actor.mesh);
+      const pose = this._extractWorldPose(actor.mesh);
+      const dSq = (pose.x - camX) ** 2 + (pose.z - camZ) ** 2;
+      if (dSq > maxRangeSq) continue;
+      this._draw2dCar(ctx, pose.x, pose.z, pose.yaw, actor.mesh.userData, elapsed, camX, camZ, camYaw, scale, cx, cy);
+    }
+
+    for (const obs of this.obstacleVehicles) {
+      if (!obs.mesh || drawnMeshes.has(obs.mesh)) continue;
+      drawnMeshes.add(obs.mesh);
+      const pose = this._extractWorldPose(obs.mesh);
+      const dSq = (pose.x - camX) ** 2 + (pose.z - camZ) ** 2;
+      if (dSq > maxRangeSq) continue;
+      this._draw2dCar(ctx, pose.x, pose.z, pose.yaw, obs.mesh.userData, elapsed, camX, camZ, camYaw, scale, cx, cy);
+    }
+
+    for (const prop of this.animatedProps) {
+      if (prop.type === 'orbit' && prop.mesh && !drawnMeshes.has(prop.mesh)) {
+        const pose = this._extractWorldPose(prop.mesh);
+        const dSq = (pose.x - camX) ** 2 + (pose.z - camZ) ** 2;
+        if (dSq > maxRangeSq) continue;
+        this._draw2dCar(ctx, pose.x, pose.z, pose.yaw, prop.mesh.userData, elapsed, camX, camZ, camYaw, scale, cx, cy);
+      }
+    }
+
+    // ۶. خودروی بازیکن
+    this._draw2dCar(
+      ctx,
+      this.playerCar.position.x,
+      this.playerCar.position.z,
+      this.playerCar.rotation.y,
+      this.playerCar.userData,
+      elapsed,
+      camX,
+      camZ,
+      camYaw,
+      scale,
+      cx,
+      cy,
+    );
+
+    ctx.restore();
+  }
+
   _handleResize() {
-    if (!this.renderer || !this.camera) return;
     const width = this.container.clientWidth || window.innerWidth;
     const height = this.container.clientHeight || window.innerHeight;
-    this.camera.aspect = width / height;
-    this.camera.updateProjectionMatrix();
+    if (this.camera) {
+      this.camera.aspect = width / height;
+      this.camera.updateProjectionMatrix();
+    }
+    if (this.is2dFallback && this.canvas2d) {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      this.canvas2d.width = Math.max(1, Math.floor(width * dpr));
+      this.canvas2d.height = Math.max(1, Math.floor(height * dpr));
+      return;
+    }
+    if (!this.renderer || !this.camera) return;
     this.renderer.setSize(width, height);
   }
 
@@ -1511,5 +2157,10 @@ export class DrivingWorld {
     window.removeEventListener('resize', this._onResize);
     this._clearDynamicWorld();
     this.renderer?.dispose();
+    if (this.canvas2d) {
+      this.canvas2d.remove();
+      this.canvas2d = null;
+      this.ctx2d = null;
+    }
   }
 }

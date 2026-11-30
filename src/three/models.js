@@ -266,10 +266,15 @@ export function createCarModel({
     wheels,
     emergencyLenses,
     turnSignal,
+    bodyColor: color,
+    isTaxi,
+    isEmergency,
+    isBraking: false,
     setTurnSignal(sig) {
       this.turnSignal = sig;
     },
     setBraking(braking) {
+      this.isBraking = !!braking;
       tailMat.emissiveIntensity = braking ? 2.2 : 0.75;
     },
     updateLights(elapsed) {
