@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <title>آیین‌ران سه‌بعدی | شبیه‌ساز آزمون آیین‌نامه راهنمایی و رانندگی ایران</title>
+    <meta
+      name="description"
+      content="بازی سه‌بعدی آموزش و شبیه‌ساز آزمون استاندارد آیین‌نامه راهنمایی و رانندگی ایران با ۳۰ سوال تصادفی، تابلوهای سه‌بعدی و چالش‌های حق تقدم."
+    />
+    <meta property="og:title" content="آیین‌ران سه‌بعدی | شبیه‌ساز آزمون آیین‌نامه ایران" />
+    <meta
+      property="og:description"
+      content="آزمون سه‌بعدی آیین‌نامه راهنمایی و رانندگی ایران؛ ۳۰ سوال تصادفی در مسیر رانندگی با حد نصاب قبولی ۲۷ پاسخ صحیح."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@500;600&family=Vazirmatn:wght@400;500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <div id="app">
+      <!-- Dedicated isolated container for Three.js WebGL canvas -->
+      <div id="canvas-container" aria-label="نمای سه‌بعدی مسیر رانندگی"></div>
+
+      <!-- Fallback banner if WebGL is unavailable -->
+      <div id="webgl-fallback" class="hidden" role="alert">
+        <div class="fallback-card">
+          <h2>عدم پشتیبانی از گرافیک سه‌بعدی (WebGL)</h2>
+          <p>لطفاً مرورگر خود را به‌روزرسانی کنید یا شتاب‌دهنده سخت‌افزاری مرورگر را فعال نمایید.</p>
+        </div>
+      </div>
+
+      <!-- Top HUD Bar (shown during active driving/quiz) -->
+      <header id="hud-top" class="hud-top hidden" aria-label="اطلاعات آزمون">
+        <div class="hud-brand">
+          <span class="hud-title">آیین‌ران سه‌بعدی</span>
+          <span class="hud-sep" aria-hidden="true">·</span>
+          <span id="hud-mode-label" class="hud-meta">آزمون ۳۰ سوالی</span>
+        </div>
+
+        <div class="hud-stats">
+          <div class="hud-stat">
+            <span class="hud-stat-label">سوال</span>
+            <strong id="hud-progress" class="hud-stat-val tabular">۰ / ۳۰</strong>
+          </div>
+          <span class="hud-sep" aria-hidden="true">|</span>
+          <div class="hud-stat">
+            <span class="hud-stat-label">صحیح</span>
+            <strong id="hud-correct" class="hud-stat-val text-ok tabular">۰</strong>
+          </div>
+          <span class="hud-sep" aria-hidden="true">|</span>
+          <div class="hud-stat">
+            <span class="hud-stat-label">غلط</span>
+            <strong id="hud-wrong" class="hud-stat-val text-err tabular">۰</strong>
+          </div>
+          <span class="hud-sep hide-sm" aria-hidden="true">|</span>
+          <div class="hud-stat hide-sm">
+            <span class="hud-stat-label">سرعت</span>
+            <strong id="hud-speed" class="hud-stat-val mono tabular">0 <small>km/h</small></strong>
+          </div>
+          <span id="hud-signal" class="hud-signal hidden" aria-live="polite"></span>
+        </div>
+
+        <div class="hud-actions">
+          <button id="btn-mute" type="button" class="icon-btn" title="قطع/وصل صدا (M)" aria-label="تنظیم صدا">
+            <span id="icon-sound">🔊</span>
+          </button>
+          <button id="btn-menu" type="button" class="btn-secondary btn-sm">خروج به منو</button>
+        </div>
+      </header>
+
+      <!-- Driving Controls Strip (shown while cruising between challenges) -->
+      <div id="driving-bar" class="driving-bar hidden">
+        <div class="driving-hint">
+          <span id="driving-status-text">در حال حرکت به سمت چالش بعدی...</span>
+          <span class="hud-sep hide-sm" aria-hidden="true">·</span>
+          <span class="hide-sm muted-text">فرمان: کلیدهای چپ و راست · شتاب: فاصله (Space)</span>
+        </div>
+        <div class="driving-touch-controls">
+          <button id="btn-steer-right" type="button" class="steer-btn" aria-label="فرمان به راست">▶</button>
+          <button id="btn-boost" type="button" class="btn-primary btn-sm">شتاب تا چالش بعدی</button>
+          <button id="btn-steer-left" type="button" class="steer-btn" aria-label="فرمان به چپ">◀</button>
+        </div>
+      </div>
+
+      <!-- Bottom-Anchored Quiz Dock (unobstructed upper 3D viewport) -->
+      <section id="quiz-dock" class="quiz-dock hidden" aria-live="polite" aria-label="سوال آزمون">
+        <div class="quiz-card">
+          <div class="quiz-header">
+            <div class="quiz-meta-line">
+              <span id="q-category" class="q-category">تابلوهای بازدارنده</span>
+              <span class="hud-sep" aria-hidden="true">·</span>
+              <span id="q-number" class="q-number tabular">سوال ۱ از ۳۰</span>
+              <span class="hud-sep" aria-hidden="true">·</span>
+              <span id="q-pass-hint" class="q-pass-hint tabular">حد نصاب: ۲۷ از ۳۰</span>
+            </div>
+            <button id="btn-toggle-cam" type="button" class="btn-ghost btn-xs" title="تغییر زاویه دوربین">
+              تغییر زاویه دید
+            </button>
+          </div>
+
+          <div class="q-question-row">
+            <div id="q-sign-wrap" class="q-sign-wrap hidden">
+              <canvas id="q-sign-preview" width="112" height="112" aria-label="پیش‌نمایش تابلوی جاده"></canvas>
+            </div>
+            <h2 id="q-text" class="q-question">متن سوال اینجا قرار می‌گیرد</h2>
+          </div>
+
+          <div id="q-options" class="q-options" role="radiogroup" aria-label="گزینه‌های پاسخ">
+            <!-- 4 option buttons injected dynamically -->
+          </div>
+
+          <div id="q-feedback" class="q-feedback hidden">
+            <div class="feedback-row">
+              <div class="feedback-body">
+                <div id="feedback-verdict" class="feedback-verdict"></div>
+                <p id="feedback-explanation" class="feedback-explanation"></p>
+              </div>
+              <button id="btn-next" type="button" class="btn-primary btn-next">
+                ادامه رانندگی
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Main Menu Overlay -->
+      <main id="menu-overlay" class="overlay-backdrop">
+        <div class="menu-panel">
+          <div class="menu-top-meta">
+            <span>آیین‌نامه راهنمایی و رانندگی ایران</span>
+            <span aria-hidden="true">·</span>
+            <span id="db-count-label" class="tabular">۱۰۲ سوال استاندارد</span>
+            <span aria-hidden="true">·</span>
+            <span>سه‌بعدی Three.js</span>
+          </div>
+
+          <h1 class="menu-title">شبیه‌ساز سه‌بعدی آزمون آیین‌نامه</h1>
+          <p class="menu-subtitle">
+            در یک مسیر سه‌بعدی رانندگی کنید؛ هنگام رسیدن به تابلوهای جاده‌ای، چهارراه‌های هم‌عرض، میادین،
+            چراغ‌های راهنمایی و بزرگراه‌ها به سوالات استاندارد پاسخ دهید و خود را برای آزمون اصلی آماده کنید.
+          </p>
+
+          <div class="exam-rules-strip">
+            <div class="rule-item">
+              <span class="rule-num tabular">۳۰</span>
+              <span class="rule-desc">سوال تصادفی در هر آزمون</span>
+            </div>
+            <div class="rule-divider" aria-hidden="true"></div>
+            <div class="rule-item">
+              <span class="rule-num tabular">۲۷</span>
+              <span class="rule-desc">حداقل پاسخ صحیح برای قبولی</span>
+            </div>
+            <div class="rule-divider" aria-hidden="true"></div>
+            <div class="rule-item">
+              <span class="rule-num tabular">۶</span>
+              <span class="rule-desc">نوع سناریوی ترافیکی سه‌بعدی</span>
+            </div>
+          </div>
+
+          <div class="mode-section">
+            <div class="mode-buttons">
+              <button id="btn-start-official" type="button" class="btn-primary btn-lg">
+                شروع آزمون اصلی (۳۰ سوال تصادفی)
+              </button>
+              <button id="btn-start-practice" type="button" class="btn-secondary btn-lg">
+                تمرین سریع (۱۰ سوال)
+              </button>
+            </div>
+
+            <div class="filter-row">
+              <label for="select-category" class="filter-label">موضوع تمرین سریع:</label>
+              <select id="select-category" class="select-input">
+                <option value="all">همه موضوعات (تصادفی)</option>
+                <option value="signs">تابلوها و علائم راهنمایی</option>
+                <option value="right_of_way">حق تقدم در تقاطع‌ها و میادین</option>
+                <option value="lights_pedestrians">چراغ راهنمایی و عابر پیاده</option>
+                <option value="speed_highway">سرعت مجاز و بزرگراه</option>
+                <option value="overtaking_parking">سبقت، پارک و فواصل ایمنی</option>
+                <option value="technical_safety">فنی خودرو، ایمنی و کمک‌های اولیه</option>
+              </select>
+            </div>
+          </div>
+
+          <div id="menu-history" class="menu-history hidden">
+            <span class="muted-text">آخرین نتیجه شما:</span>
+            <strong id="last-score-text" class="tabular"></strong>
+          </div>
+        </div>
+      </main>
+
+      <!-- Results & Review Overlay -->
+      <section id="results-overlay" class="overlay-backdrop hidden" aria-label="نتیجه آزمون">
+        <div class="results-panel">
+          <div class="results-header">
+            <div id="res-verdict-tag" class="res-verdict"></div>
+            <h2 id="res-title" class="res-title"></h2>
+            <p id="res-subtitle" class="res-subtitle"></p>
+          </div>
+
+          <div class="res-metrics">
+            <div class="metric-box">
+              <span class="metric-label">نمره کل</span>
+              <strong id="res-score" class="metric-val tabular">۰ / ۳۰</strong>
+            </div>
+            <div class="metric-box">
+              <span class="metric-label">پاسخ صحیح</span>
+              <strong id="res-correct" class="metric-val text-ok tabular">۰</strong>
+            </div>
+            <div class="metric-box">
+              <span class="metric-label">پاسخ غلط</span>
+              <strong id="res-wrong" class="metric-val text-err tabular">۰</strong>
+            </div>
+            <div class="metric-box">
+              <span class="metric-label">درصد قبولی</span>
+              <strong id="res-percent" class="metric-val tabular">۰٪</strong>
+            </div>
+          </div>
+
+          <div class="review-section">
+            <h3 id="review-heading" class="review-heading">مرور اشتباهات آزمون</h3>
+            <div id="review-list" class="review-list"></div>
+          </div>
+
+          <div class="results-actions">
+            <button id="btn-retry" type="button" class="btn-primary btn-lg">
+              شروع آزمون تصادفی جدید
+            </button>
+            <button id="btn-back-menu" type="button" class="btn-secondary btn-lg">
+              بازگشت به صفحه اصلی
+            </button>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
